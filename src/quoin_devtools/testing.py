@@ -58,10 +58,11 @@ def normalize_postgres_url(
     if driver is not None:
         suffix = driver.strip()
         if suffix.lower().startswith("postgresql+"):
-            suffix = suffix.split("+", 1)[1]
-        suffix = suffix.lstrip("+")
+            suffix = suffix[len("postgresql+") :]
         if not suffix:
             raise ValueError(f"{label}: driver must not be empty")
+        if not _POSTGRES_DRIVER_SCHEME.match(f"postgresql+{suffix}"):
+            raise ValueError(f"{label}: driver must be a valid postgresql+<driver> scheme name")
         if not explicit_driver or replace_driver:
             base = f"postgresql+{suffix}"
     return f"{base}://{rest}"

@@ -412,3 +412,20 @@ jobs:
       - run: real
 """
     assert [step.command for step in parse_workflow_steps(sample)] == ["real"]
+
+
+def test_jobs_header_with_comment_parses_steps_and_defaults() -> None:
+    sample = """\
+jobs: # trailing comment on jobs header
+  x:
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - run: cmd
+        name: Run
+"""
+    assert parse_workflow_steps(sample) == [
+        WorkflowStep(cwd="web", command="cmd", name="Run", job="x")
+    ]
+    assert parse_workflow_commands(sample) == ["cmd"]

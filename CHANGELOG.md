@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `testing`: validate the `driver` argument in `normalize_postgres_url` with
+  the same `postgresql+<driver>` allowlist as URL schemes.
+- `ci_parity`: accept a `jobs:` header with a trailing comment, parsing its
+  steps and job defaults as before.
 - `ci_parity`: parse every YAML step mapping key order (including `id`, `if`,
   `env`, `shell`, `timeout-minutes` first and bare `-`), block scalar
   indicators/comments, quoted inline scalars, and normalize `.` working

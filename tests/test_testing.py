@@ -89,6 +89,9 @@ def test_normalize_postgres_url_errors() -> None:
     assert "supersecret" not in str(exc.value)
     with pytest.raises(ValueError, match="driver must not be empty"):
         normalize_postgres_url("postgresql://u@h/db", driver="  ")
+    for bad_driver in ("bad/scheme", "postgresql+bad/scheme", "+asyncpg", "async pg"):
+        with pytest.raises(ValueError, match="driver must be a valid postgresql\\+<driver>"):
+            normalize_postgres_url("postgresql://u@h/db", driver=bad_driver)
     with pytest.raises(ValueError, match="is not a PostgreSQL URL"):
         normalize_postgres_url("postgresql://u@h/db"[:10])
 

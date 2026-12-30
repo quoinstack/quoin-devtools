@@ -34,6 +34,7 @@ _DASH_LINE = re.compile(r"^(?P<indent>[ ]*)-(?:(?P<space>[ ]+)(?P<rest>\S.*))?[ 
 _KEY_LINE = re.compile(r"^(?P<key>[A-Za-z0-9_-]+):(?:[ ]+(?P<value>.*))?$")
 _WORKDIR_LINE = re.compile(r"^[ ]*working-directory:[ ]*(?P<value>.*?)[ ]*$")
 _JOB_LINE = re.compile(r"^  (?P<name>[A-Za-z0-9_-]+):[ ]*$")
+_JOBS_LINE = re.compile(r"^jobs:[ \t]*(?:#.*)?$")
 _STEPS_LINE = re.compile(r"^steps:[ \t]*(?:#.*)?$")
 _BLOCK_HEADER = re.compile(r"^(?P<style>[|>])(?P<mods>[0-9+-]*)(?:[ \t]+#.*)?$")
 _SINGLE_QUOTED = re.compile(r"^'(?P<value>(?:[^']|'')*)'(?:[ \t]+#.*)?$")
@@ -255,7 +256,7 @@ def _default_workdirs(lines: list[str]) -> tuple[str, dict[str, str]]:
     defaults_indent: int | None = None
     run_indent: int | None = None
     for line in lines:
-        if line.rstrip() == "jobs:":
+        if _JOBS_LINE.match(line):
             in_jobs = True
             job = None
             defaults_indent = None
@@ -319,7 +320,7 @@ def parse_workflow_steps(text: str) -> list[WorkflowStep]:
         line = lines[index]
         stripped = line.strip()
         indent = len(line) - len(line.lstrip(" ")) if stripped else 0
-        if line.rstrip() == "jobs:":
+        if _JOBS_LINE.match(line):
             in_jobs = True
             job = None
             steps_indent = None
