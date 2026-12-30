@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `ci_parity`: parse every YAML step mapping key order (including `id`, `if`,
+  `env`, `shell`, `timeout-minutes` first and bare `-`), block scalar
+  indicators/comments, quoted inline scalars, and normalize `.` working
+  directories to the repo root; ignore non-step list items outside `steps:`.
+  Add `--exclude-name` for documented CI-only steps.
+- `versioning`: locate the root `package.json` `version` property structurally
+  (nested dependency versions no longer match; missing/multiple root matches
+  fail), enforce package token boundaries in `pin_target`, and skip
+  `--changes` output during `bump --dry-run`.
+- `verify`/`testing`: redact env-prefix values in command echoes and omit raw
+  URLs/credentials from errors; allowlist PostgreSQL URL schemes consistently;
+  pass the throwaway PostgreSQL password to Docker via environment-only
+  `--env POSTGRES_PASSWORD` instead of argv; normalize stripped image input.
+- `client`: resolve relative codegen output paths against `CodegenConfig.root`
+  consistently across commands and file checks; unwrap array `items` and resolve
+  item refs for `allow_list_model` required-field checks.
+- `openapi`: validate top-level `security` inherited by operations that omit
+  their own `security`.
+- `migration_lint`: resolve relative versions/exemptions paths against
+  `repo_root` in `MigrationLintConfig` and the CLI, keeping absolute overrides.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

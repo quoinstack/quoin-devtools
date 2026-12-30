@@ -388,3 +388,60 @@ def test_export_openapi_no_transform_branches(
     assert export_openapi(output, document_provider=lambda: {"é": 1}, ensure_ascii=False) == 0
     assert "é" in output.read_text(encoding="utf-8")
     assert len(HTTP_METHODS) == 8
+
+
+def test_validate_security_inherits_top_level_security() -> None:
+    inherited = {
+        "components": {"securitySchemes": {"bearerAuth": {"type": "http"}}},
+        "security": [{"bearerAuth": []}],
+        "paths": {"/a": {"get": {"operationId": "a"}}},
+    }
+    assert (
+        validate_security(
+            inherited,
+            required_schemes=["bearerAuth"],
+            allowed_schemes=["bearerAuth"],
+            require_operation_security=True,
+        )
+        == []
+    )
+
+    undefined = {
+        "components": {"securitySchemes": {"bearerAuth": {"type": "http"}}},
+        "security": [{"missing": []}],
+        "paths": {"/a": {"get": {}}},
+    }
+    problems = validate_security(undefined, required_schemes=["bearerAuth"])
+    assert any("GET /a: references undefined security scheme 'missing'" in p for p in problems)
+    assert any(
+        "GET /a: operation does not accept required scheme 'bearerAuth'" in p for p in problems
+    )
+
+    empty_global = {
+        "components": {"securitySchemes": {"bearerAuth": {"type": "http"}}},
+        "security": [],
+        "paths": {"/a": {"get": {}}},
+    }
+    assert "GET /a: operation security is empty" in validate_security(
+        empty_global, require_operation_security=True
+    )
+
+    override = {
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http"},
+                "cookie": {"type": "apiKey"},
+            }
+        },
+        "security": [{"bearerAuth": []}],
+        "paths": {"/a": {"get": {"security": [{"cookie": []}]}}},
+    }
+    problems = validate_security(override, required_schemes=["bearerAuth"])
+    assert any("does not accept required scheme 'bearerAuth'" in p for p in problems)
+
+    missing = {"paths": {"/a": {"get": {}}}}
+    assert validate_security(missing, require_operation_security=True) == [
+        "GET /a: missing operation security"
+    ]
+    malformed = {"security": "not-a-list", "paths": {"/a": {"get": {}}}}
+    assert validate_security(malformed) == ["GET /a: operation security is not a list"]

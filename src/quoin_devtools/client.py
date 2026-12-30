@@ -72,6 +72,12 @@ def _resolve(root: Path, path: Path) -> Path:
     return path if path.is_absolute() else Path(root) / path
 
 
+def _resolve_output(config: CodegenConfig, output: Path) -> Path:
+    root = Path(config.root).resolve()
+    path = Path(output)
+    return path if path.is_absolute() else root / path
+
+
 def _input_argument(config: CodegenConfig) -> str:
     root = Path(config.root)
     input_path = _resolve(root, config.input_path)
@@ -150,11 +156,11 @@ def render_generated(
     runner: Runner | None = None,
 ) -> None:
     """Run codegen, isolated ruff fixes and optional ``__all__`` append."""
-    root = Path(config.root)
+    root = Path(config.root).resolve()
     input_path = _resolve(root, config.input_path)
     if not input_path.is_file():
         raise FileNotFoundError(f"OpenAPI input not found: {input_path}")
-    target = Path(output)
+    target = _resolve_output(config, output)
     target.parent.mkdir(parents=True, exist_ok=True)
     _run_checked(build_generator_command(config, target), cwd=root, runner=runner)
     for command in build_ruff_commands(config, target):
@@ -186,7 +192,9 @@ def is_generated_current(
     runner: Runner | None = None,
 ) -> bool:
     """Whether *output* equals a fresh generation, byte for byte (LF-normalized)."""
-    target = Path(output) if output is not None else Path(config.output_path)
+    target = _resolve_output(
+        config, Path(output) if output is not None else Path(config.output_path)
+    )
     if not target.is_file():
         return False
     with tempfile.TemporaryDirectory() as directory:
@@ -459,12 +467,14 @@ def check_generated_model(
     if model is None:
         return
     base = model
+    unwrapped_list = False
     if allow_list_model and get_origin(model) is list:
         arguments = get_args(model)
         if len(arguments) != 1:
             report.failures.append(f"{operation_id}: {role} list model has no single item type")
             return
         base = arguments[0]
+        unwrapped_list = True
     name = getattr(base, "__name__", None)
     if not isinstance(name, str):
         report.failures.append(f"{operation_id}: {role} model has no class name")
@@ -476,6 +486,21 @@ def check_generated_model(
     if resolved is None:
         report.failures.append(f"{operation_id}: {role} model {name} has no schema in the contract")
         return
+    if unwrapped_list:
+        items = resolved.get("items")
+        if isinstance(items, Mapping):
+            item_resolved = _resolve_schema(items, schema_index_map)
+            if item_resolved is None:
+                report.failures.append(
+                    f"{operation_id}: {role} list model {name} has no item schema in the contract"
+                )
+                return
+            resolved = item_resolved
+        elif resolved.get("type") == "array":
+            report.failures.append(
+                f"{operation_id}: {role} list model {name} has no item schema in the contract"
+            )
+            return
     if is_root_model(base):
         _check_root_model(
             report,

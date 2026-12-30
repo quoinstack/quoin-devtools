@@ -196,3 +196,70 @@ def test_cli_main_success_issue_missing_and_config_paths(
         == 1
     )
     capsys.readouterr()
+
+
+def test_relative_versions_and_exemptions_resolve_against_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _write_versions(repo, '    op.drop_column("agents", "legacy")\n')
+    registry = repo / "custom" / "waivers.toml"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(
+        '[[exemptions]]\nfile = "0001_test.py"\nrule = "MIG001"\n'
+        'reason = "shipped legacy column kept for compatibility"\n',
+        encoding="utf-8",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    config = MigrationLintConfig(
+        repo_root=repo,
+        versions_dir=Path("alembic/versions"),
+        exemptions_path=Path("custom/waivers.toml"),
+    )
+    assert config.resolved_versions_dir == repo / "alembic" / "versions"
+    assert config.resolved_exemptions_path == repo / "custom" / "waivers.toml"
+    assert lint_repository(config) == []
+
+    absolute = MigrationLintConfig(
+        repo_root=repo,
+        versions_dir=repo / "alembic" / "versions",
+        exemptions_path=registry,
+    )
+    assert absolute.resolved_versions_dir == repo / "alembic" / "versions"
+    assert absolute.resolved_exemptions_path == registry
+    assert lint_repository(absolute) == []
+
+    assert (
+        main(
+            [
+                "--repo-root",
+                str(repo),
+                "alembic/versions",
+                "--exemptions",
+                "custom/waivers.toml",
+            ]
+        )
+        == 0
+    )
+    assert "OK" in capsys.readouterr().out
+    assert main(["alembic/versions"]) == 2
+    capsys.readouterr()
+    assert (
+        main(
+            ["--repo-root", str(repo), "alembic/versions"],
+            default_exemptions_path=Path("custom/waivers.toml"),
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        main(
+            ["--repo-root", str(repo)],
+            default_versions_dir=Path("alembic/versions"),
+            default_exemptions_path=Path("custom/waivers.toml"),
+        )
+        == 0
+    )

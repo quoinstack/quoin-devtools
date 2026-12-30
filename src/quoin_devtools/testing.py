@@ -10,12 +10,14 @@ pytest-specific wrappers live in :mod:`quoin_devtools.pytest_helpers`.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable, Mapping
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
 DatabaseNameMatch = Literal["contains", "endswith"]
 DEFAULT_TEST_DATABASE_MARKER = "_test"
+_POSTGRES_DRIVER_SCHEME = re.compile(r"^postgresql\+[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 class DestructiveDatabaseError(ValueError):
@@ -41,18 +43,17 @@ def normalize_postgres_url(
         raise ValueError(f"{label} is empty")
     scheme, separator, rest = raw.partition("://")
     if not separator:
-        raise ValueError(f"{label} is not a PostgreSQL URL: {url!r}")
+        raise ValueError(f"{label} is not a PostgreSQL URL")
     lowered = scheme.lower()
     if lowered in {"postgres", "postgresql"}:
         base = "postgresql"
         explicit_driver = False
-    elif lowered.startswith("postgresql+") and len(lowered) > len("postgresql+"):
+    elif _POSTGRES_DRIVER_SCHEME.match(lowered):
         base = lowered
         explicit_driver = True
     else:
         raise ValueError(
-            f"{label} must be a PostgreSQL URL (got scheme {scheme!r}); "
-            "PostgreSQL is the only supported database"
+            f"{label} must be a PostgreSQL URL; PostgreSQL is the only supported database"
         )
     if driver is not None:
         suffix = driver.strip()

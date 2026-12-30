@@ -62,7 +62,7 @@ def test_parse_workflow_steps_handles_blocks_workdir_jobs_and_nesting() -> None:
         ("build", "web", "first line\n  second line"),
         ("build", "web", "echo one\necho two"),
         ("build", "web", "third"),
-        ("test", "", '"uv run pytest -q"'),
+        ("test", "", "uv run pytest -q"),
     ]
     assert steps[0].name == "Lint"
     assert steps[2].name == "Folded"
@@ -95,7 +95,8 @@ def test_parse_workflow_ignores_non_step_bullets_and_blank_steps() -> None:
 def test_normalization_helpers() -> None:
     assert normalize_command("  uv\t run\n  ruff  ") == "uv run ruff"
     assert normalize_cwd("'./web\\sub/'") == "web/sub"
-    assert normalize_cwd(" . ") == "."
+    assert normalize_cwd(" . ") == ""
+    assert normalize_cwd(".") == normalize_cwd("./") == normalize_cwd("") == ""
     assert normalize_cwd("") == ""
 
 
@@ -209,7 +210,7 @@ COMMANDS = [
     ("Block", "web", "first line\\n  second line"),
     ("Folded", "web", "echo one echo two"),
     ("Third", "web", "third"),
-    ("Test", '"uv run pytest -q"'),
+    ("Test", "uv run pytest -q"),
 ]
 """,
         encoding="utf-8",
@@ -301,3 +302,113 @@ def test_cli_default_workflow_discovery_and_ignore_cwd(
 
 def test_module_has_public_helper_aliases() -> None:
     assert ci_parity.WorkflowStep is WorkflowStep
+
+
+def test_any_step_first_key_bare_dash_and_false_pass_prevention() -> None:
+    sample = """\
+jobs:
+  x:
+    steps:
+      - id: first
+        name: ID first
+        run: cmd-id
+      - if: always()
+        run: cmd-if
+      - env:
+          SECRET: value
+        name: Env first
+        run: cmd-env
+      - shell: bash
+        run: cmd-shell
+      - timeout-minutes: 5
+        run: cmd-timeout
+      -
+        name: Bare dash
+        run: cmd-bare
+      - uses: actions/checkout@v1
+      - name: No run
+        uses: actions/setup@v1
+"""
+    steps = parse_workflow_steps(sample)
+    assert [(step.name, step.command) for step in steps] == [
+        ("ID first", "cmd-id"),
+        (None, "cmd-if"),
+        ("Env first", "cmd-env"),
+        (None, "cmd-shell"),
+        (None, "cmd-timeout"),
+        ("Bare dash", "cmd-bare"),
+    ]
+    # A first-key step that used to be skipped must now participate in parity.
+    verify_steps = [
+        WorkflowStep(cwd="", command="cmd-id"),
+        WorkflowStep(cwd="", command="cmd-if"),
+        WorkflowStep(cwd="", command="cmd-env"),
+        WorkflowStep(cwd="", command="cmd-shell"),
+        WorkflowStep(cwd="", command="cmd-timeout"),
+        WorkflowStep(cwd="", command="cmd-bare"),
+        WorkflowStep(cwd="", command="missing-from-ci"),
+    ]
+    report = compare_steps(steps, verify_steps)
+    assert not report.ok
+    assert [step.command for step in report.missing_in_workflow] == ["missing-from-ci"]
+
+
+def test_scalar_headers_comments_and_inline_quotes() -> None:
+    sample = """\
+jobs:
+  x:
+    steps:
+      - run: |2
+          indented one
+            indented two
+      - run: |+ # keep trailing comment
+          plus line
+      - run: >- # folded comment
+          folded one
+          folded two
+      - run: 'single quoted cmd'
+      - run: "double quoted cmd" # trailing comment
+      - run: echo hi # yaml comment
+        working-directory: './web/' # cwd comment
+"""
+    steps = parse_workflow_steps(sample)
+    assert [step.command for step in steps] == [
+        "indented one\n  indented two",
+        "plus line",
+        "folded one\nfolded two",
+        "single quoted cmd",
+        "double quoted cmd",
+        "echo hi",
+    ]
+    assert steps[-1].cwd == "web"
+
+
+def test_dot_working_directory_matches_omitted_cwd() -> None:
+    workflow = (
+        "jobs:\n  x:\n    steps:\n      - run: cmd\n        working-directory: .\n"
+        "      - run: cmd2\n        working-directory: ./\n"
+    )
+    verify = [
+        WorkflowStep(cwd="", command="cmd"),
+        WorkflowStep(cwd="", command="cmd2"),
+    ]
+    assert [(step.cwd, step.command) for step in parse_workflow_steps(workflow)] == [
+        ("", "cmd"),
+        ("", "cmd2"),
+    ]
+    assert compare_steps(parse_workflow_steps(workflow), verify).ok
+
+
+def test_steps_outside_steps_list_are_ignored() -> None:
+    sample = """\
+jobs:
+  x:
+    strategy:
+      matrix:
+        include:
+          - id: matrix
+            run: should-not-be-a-step
+    steps:
+      - run: real
+"""
+    assert [step.command for step in parse_workflow_steps(sample)] == ["real"]

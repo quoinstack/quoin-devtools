@@ -50,7 +50,6 @@ _TO_PEP440 = {"alpha": "a", "beta": "b", "rc": "rc"}
 
 PYPROJECT_PATTERN = r'^version\s*=\s*"(?P<version>[^"]+)"'
 INIT_PATTERN = r'^__version__\s*=\s*"(?P<version>[^"]+)"'
-PACKAGE_JSON_PATTERN = r'"version"\s*:\s*"(?P<version>[^"]+)"'
 _VALID_FORMATS = frozenset({"pep440", "semver", "literal"})
 
 
@@ -122,13 +121,14 @@ def resolve_bump_spec(current: str, raw: str) -> str:
 
 @dataclass(frozen=True)
 class VersionTarget:
-    """One place a version is stored, located by a ``(?P<version>...)`` regex."""
+    """One place a version is stored, located by a regex or root JSON property."""
 
     name: str
     path: str
     pattern: str
     format: VersionFormat = "pep440"
     section: str | None = None
+    root_json_key: str | None = None
 
     def __post_init__(self) -> None:
         if self.format not in _VALID_FORMATS:
@@ -177,8 +177,18 @@ def package_json_target(
     name: str | None = None,
     format: VersionFormat = "semver",
 ) -> VersionTarget:
-    """Target the root ``"version": "..."`` property of a package.json file."""
-    return VersionTarget(name=name or path, path=path, pattern=PACKAGE_JSON_PATTERN, format=format)
+    """Target the root ``"version": "..."`` property of a package.json file.
+
+    The location is structural JSON scanning, so nested dependency objects
+    containing their own ``version`` properties never match.
+    """
+    return VersionTarget(
+        name=name or path,
+        path=path,
+        pattern="",
+        format=format,
+        root_json_key="version",
+    )
 
 
 def uv_lock_target(
@@ -204,8 +214,17 @@ def pin_target(
     name: str | None = None,
     format: VersionFormat = "literal",
 ) -> VersionTarget:
-    """Target an exact ``"package==<version>"`` dependency pin."""
-    pattern = r'["\']?' + re.escape(package) + r'==(?P<version>[^"\'\s]+)["\']?'
+    """Target an exact ``"package==<version>"`` dependency pin.
+
+    Token boundaries prevent ``foo`` from matching ``quoin-foo==...`` and
+    quotes are optional so both quoted dependency arrays and plain files work.
+    """
+    pattern = (
+        r"(?i)(?<![A-Za-z0-9._-])"
+        r'["\']?' + re.escape(package) + r'==(?P<version>[^"\'\s,;)]+)'
+        r'["\']?'
+        r"(?![A-Za-z0-9._-])"
+    )
     return VersionTarget(
         name=name or f"{path} ({package} pin)",
         path=path,
@@ -253,7 +272,86 @@ def _section_bounds(text: str, section: str) -> tuple[int, int]:
     return start, len(text)
 
 
+def _json_root_property_span(
+    text: str, key: str, target_name: str, path: str
+) -> tuple[str, int, int]:
+    """Locate a root-object string property in JSON, preserving formatting."""
+    decoder = json.JSONDecoder()
+    length = len(text)
+    index = 0
+    while index < length and text[index] in " \t\r\n":
+        index += 1
+    if index >= length or text[index] != "{":
+        raise ValueError(f"{target_name}: root of {path} is not a JSON object")
+    index += 1
+    matches: list[tuple[str, int, int]] = []
+    while True:
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index < length and text[index] == "}":
+            index += 1
+            break
+        try:
+            property_name, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{target_name}: invalid JSON in {path}: {error.msg}") from error
+        if not isinstance(property_name, str) or end > length:
+            raise ValueError(f"{target_name}: invalid JSON object key in {path}")
+        index = end
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index >= length or text[index] != ":":
+            raise ValueError(f"{target_name}: expected ':' after property in {path}")
+        index += 1
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        value_start = index
+        try:
+            value, value_end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{target_name}: invalid JSON value in {path}: {error.msg}") from error
+        if property_name == key:
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"{target_name}: root JSON property {key!r} in {path} is not a string"
+                )
+            if (
+                value_end - value_start < 2
+                or text[value_start] != '"'
+                or text[value_end - 1] != '"'
+            ):
+                raise ValueError(
+                    f"{target_name}: could not locate root JSON string {key!r} in {path}"
+                )
+            matches.append((value, value_start + 1, value_end - 1))
+        index = value_end
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index < length and text[index] == ",":
+            index += 1
+            while index < length and text[index] in " \t\r\n":
+                index += 1
+            if index < length and text[index] == "}":
+                raise ValueError(f"{target_name}: malformed JSON object in {path}")
+            continue
+        if index < length and text[index] == "}":
+            index += 1
+            break
+        raise ValueError(f"{target_name}: malformed JSON object in {path}")
+    if text[index:].strip():
+        raise ValueError(f"{target_name}: malformed JSON document in {path}")
+    if not matches:
+        raise ValueError(f"{target_name}: no root JSON property {key!r} in {path}")
+    if len(matches) > 1:
+        raise ValueError(
+            f"{target_name}: root JSON property {key!r} matched {len(matches)} times in {path}"
+        )
+    return matches[0]
+
+
 def _version_span(text: str, target: VersionTarget) -> tuple[str, int, int]:
+    if target.root_json_key is not None:
+        return _json_root_property_span(text, target.root_json_key, target.name, target.path)
     compiled = _compiled(target)
     region = text
     offset = 0
@@ -666,7 +764,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     bump_parser = subcommands.add_parser("bump", help="write one version everywhere")
     bump_parser.add_argument("version", help="version or major|minor|patch")
     bump_parser.add_argument("--dry-run", action="store_true")
-    bump_parser.add_argument("--changes", type=Path, help="write change record JSON here")
+    bump_parser.add_argument(
+        "--changes",
+        type=Path,
+        help="write change record JSON here (skipped with --dry-run)",
+    )
     rollback_parser = subcommands.add_parser("rollback", help="restore a recorded bump")
     rollback_parser.add_argument("--changes", type=Path, required=True)
     rollback_parser.add_argument("--dry-run", action="store_true")
@@ -702,7 +804,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 canonical=config.canonical,
                 dry_run=args.dry_run,
             )
-            if args.changes is not None:
+            if args.changes is not None and not args.dry_run:
                 _write_changes_file(args.changes, changes)
         else:
             changes = rollback_versions(

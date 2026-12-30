@@ -168,10 +168,22 @@ class MigrationLintConfig:
 
     @property
     def resolved_versions_dir(self) -> Path:
-        """The versions directory: explicit override or <repo>/alembic/versions."""
+        """The versions directory: override resolved against repo_root, or default."""
         if self.versions_dir is not None:
-            return Path(self.versions_dir)
+            return _resolve_against_repo(self.repo_root, self.versions_dir)
         return Path(self.repo_root) / "alembic" / "versions"
+
+    @property
+    def resolved_exemptions_path(self) -> Path | None:
+        """Explicit exemption registry resolved against repo_root, if supplied."""
+        if self.exemptions_path is None:
+            return None
+        return _resolve_against_repo(self.repo_root, self.exemptions_path)
+
+
+def _resolve_against_repo(repo_root: Path, path: Path) -> Path:
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else Path(repo_root) / candidate
 
 
 @dataclass(frozen=True)
@@ -1330,7 +1342,7 @@ def lint_repository(config: MigrationLintConfig) -> list[LintIssue]:
     """Lint the versions directory and exemption registry named by *config*."""
     return lint_directory(
         config.resolved_versions_dir,
-        exemptions_path=config.exemptions_path,
+        exemptions_path=config.resolved_exemptions_path,
         exemptions_filename=config.exemptions_filename,
     )
 
@@ -1369,17 +1381,19 @@ def main(
         help="Filename auto-discovered next to the versions directory",
     )
     args = parser.parse_args(argv)
+    repo_root = Path(args.repo_root) if args.repo_root else Path.cwd()
     if args.versions_dir:
-        versions_dir = Path(args.versions_dir)
+        versions_dir = _resolve_against_repo(repo_root, Path(args.versions_dir))
     elif default_versions_dir is not None:
-        versions_dir = Path(default_versions_dir)
+        versions_dir = _resolve_against_repo(repo_root, Path(default_versions_dir))
     else:
-        repo_root = Path(args.repo_root) if args.repo_root else Path.cwd()
         versions_dir = repo_root / "alembic" / "versions"
     if args.exemptions:
-        exemptions_path: Path | None = Path(args.exemptions)
+        exemptions_path: Path | None = _resolve_against_repo(repo_root, Path(args.exemptions))
+    elif default_exemptions_path is not None:
+        exemptions_path = _resolve_against_repo(repo_root, Path(default_exemptions_path))
     else:
-        exemptions_path = default_exemptions_path
+        exemptions_path = None
     try:
         issues = lint_directory(
             versions_dir,

@@ -750,3 +750,135 @@ def test_check_wheel_main_success_error_and_failures(
     bad_config.mkdir()
     (bad_config / "pyproject.toml").write_text("[project\n", encoding="utf-8")
     assert check_wheel_main(["--dist", str(dist), "--project-dir", str(bad_config)]) == 2
+
+
+def test_codegen_paths_resolve_against_config_root_from_another_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    other = tmp_path / "elsewhere"
+    root.mkdir()
+    other.mkdir()
+    input_path = root / "contracts" / "openapi.json"
+    input_path.parent.mkdir()
+    input_path.write_text("{}", encoding="utf-8")
+    config = CodegenConfig(
+        root=root,
+        input_path=Path("contracts/openapi.json"),
+        output_path=Path("src/pkg/models/_generated.py"),
+    )
+    commands: list[list[str]] = []
+    content = "class A: ...\n"
+
+    def fake_run(argv: list[str], *, cwd: Path, check: bool = False) -> Any:
+        commands.append(list(argv))
+        if "--output" in argv:
+            target = Path(argv[argv.index("--output") + 1])
+            assert target.is_absolute()
+            target.write_text(content, encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.chdir(other)
+    real_render = client.render_generated
+    real_current = client.is_generated_current
+
+    def render_with_fake(config_arg: CodegenConfig, output_arg: Path, **_: Any) -> None:
+        real_render(config_arg, output_arg, runner=fake_run)
+
+    def current_with_fake(
+        config_arg: CodegenConfig, output_arg: Path | None = None, **_: Any
+    ) -> bool:
+        return real_current(config_arg, output_arg, runner=fake_run)
+
+    monkeypatch.setattr(client, "render_generated", render_with_fake)
+    monkeypatch.setattr(client, "is_generated_current", current_with_fake)
+    assert codegen_main(config, ["--output", "src/pkg/models/_generated.py"]) == 0
+    expected = root / "src" / "pkg" / "models" / "_generated.py"
+    assert expected.read_text(encoding="utf-8") == content
+    assert not (other / "src" / "pkg" / "models" / "_generated.py").exists()
+    assert codegen_main(config, ["--output", "src/pkg/models/_generated.py", "--check"]) == 0
+    assert all(
+        Path(argv[argv.index("--output") + 1]).is_absolute()
+        for argv in commands
+        if "--output" in argv
+    )
+
+
+def test_check_generated_model_unwraps_array_items_and_resolves_refs() -> None:
+    class FakeFieldInfo:
+        def __init__(self, required: bool) -> None:
+            self._required = required
+
+        def is_required(self) -> bool:
+            return self._required
+
+    class Item:
+        model_fields = {"a": FakeFieldInfo(True), "b": FakeFieldInfo(False)}
+
+    generated = SimpleNamespace(Item=Item)
+    item_schema = {"type": "object", "required": ["a"], "properties": {}}
+    schema_map = {"Item": item_schema}
+    array_schema = {
+        "type": "array",
+        "items": {"$ref": "#/components/schemas/Item"},
+    }
+    report = ContractReport()
+    check_generated_model(
+        report,
+        operation_id="list_items",
+        role="response",
+        model=list[Item],
+        schema=array_schema,
+        schema_index_map=schema_map,
+        generated_module=generated,
+        allow_list_model=True,
+    )
+    assert report.ok, report.failures
+
+    ref_array_map = {
+        "ItemList": array_schema,
+        "Item": item_schema,
+    }
+    report = ContractReport()
+    check_generated_model(
+        report,
+        operation_id="list_items",
+        role="response",
+        model=list[Item],
+        schema={"$ref": "#/components/schemas/ItemList"},
+        schema_index_map=ref_array_map,
+        generated_module=generated,
+        allow_list_model=True,
+    )
+    assert report.ok, report.failures
+
+    bad_item_schema = {"type": "object", "required": [], "properties": {}}
+    report = ContractReport()
+    check_generated_model(
+        report,
+        operation_id="list_items",
+        role="response",
+        model=list[Item],
+        schema={"type": "array", "items": {"$ref": "#/components/schemas/Item"}},
+        schema_index_map={"Item": bad_item_schema},
+        generated_module=generated,
+        allow_list_model=True,
+    )
+    assert any("requires ['a']" in failure for failure in report.failures)
+
+    for schema in (
+        {"type": "array"},
+        {"type": "array", "items": {"$ref": "#/components/schemas/Missing"}},
+    ):
+        report = ContractReport()
+        check_generated_model(
+            report,
+            operation_id="list_items",
+            role="response",
+            model=list[Item],
+            schema=schema,
+            schema_index_map={"Item": item_schema},
+            generated_module=generated,
+            allow_list_model=True,
+        )
+        assert any("has no item schema" in failure for failure in report.failures)

@@ -22,6 +22,7 @@ from quoin_devtools.verify import (
     parse_steps,
     postgres_database,
     read_postgres_image,
+    redact_command,
     resolve_executable,
     run_step,
     run_steps,
@@ -45,10 +46,18 @@ def test_parse_env_prefix_and_errors() -> None:
     env, argv = parse_env_prefix('cmd "A=not-prefix"')
     assert env == {}
     assert argv == ["cmd", "A=not-prefix"]
-    with pytest.raises(ValueError, match="no executable"):
-        parse_env_prefix("A=1 B=2")
-    with pytest.raises(ValueError, match="could not parse"):
-        parse_env_prefix("cmd 'unterminated")
+    with pytest.raises(ValueError, match="no executable") as exc:
+        parse_env_prefix("API_TOKEN=supersecret")
+    assert "supersecret" not in str(exc.value)
+    with pytest.raises(ValueError, match="could not parse") as exc:
+        parse_env_prefix("API_TOKEN=supersecret 'unterminated")
+    assert "supersecret" not in str(exc.value)
+
+
+def test_redact_command_hides_env_values() -> None:
+    assert redact_command("A=secret B='two words' tool --x 1") == "A=*** B=*** tool --x 1"
+    assert redact_command("plain cmd --flag") == "plain cmd --flag"
+    assert redact_command("bad 'unterminated") == "<unparseable command>"
 
 
 def test_resolve_executable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -103,7 +112,7 @@ def test_run_step_success_env_prefix_cwd_and_multiline(tmp_path: Path) -> None:
     assert calls[0]["env"] == {"KEEP": "yes", "A": "1"}
     assert calls[1]["env"]["A"] == "old"
     assert echoes[0] == "==> Multi"
-    assert "$ A=1 tool one" in echoes[1]
+    assert "$ A=*** tool one" in echoes[1]
 
 
 def test_run_step_stops_at_first_failure(
@@ -241,6 +250,20 @@ def test_wait_until_ready_success_exit_and_timeout() -> None:
     assert calls == 1
 
 
+def test_run_step_echo_redacts_env_prefix_secret() -> None:
+    echoes: list[str] = []
+    result = run_step(
+        Step("Secret", "API_TOKEN=supersecret tool arg"),
+        env={},
+        echo=echoes.append,
+        runner=lambda *a, **k: SimpleNamespace(returncode=0),
+    )
+    assert result.ok
+    joined = "\n".join(echoes)
+    assert "supersecret" not in joined
+    assert "API_TOKEN=***" in joined
+
+
 def test_postgres_database_from_url_and_url_property() -> None:
     db = PostgresDatabase.from_url(
         "postgresql+asyncpg://us%40er:p%2Fw@db.internal:5433/app_db?sslmode=disable"
@@ -261,10 +284,19 @@ def test_postgres_database_from_url_and_url_property() -> None:
     assert PostgresDatabase("h", 2, "", "d", "", "postgresql", "x=1").url == (
         "postgresql://h:2/d?x=1"
     )
-    with pytest.raises(ValueError, match="not a PostgreSQL URL"):
+    with pytest.raises(ValueError, match="must be a PostgreSQL URL"):
         PostgresDatabase.from_url("mysql://u@h/d")
     with pytest.raises(ValueError, match="invalid PostgreSQL URL port"):
         PostgresDatabase.from_url("postgresql://u@h:notaport/d")
+    for bad in (
+        "postgresfoo://user:supersecret@host/db",
+        "mysql://user:supersecret@host/db",
+        "supersecret-without-scheme",
+    ):
+        with pytest.raises(ValueError) as exc:
+            PostgresDatabase.from_url(bad)
+        assert "supersecret" not in str(exc.value)
+        assert "user@" not in str(exc.value)
 
 
 def test_postgres_database_uses_configured_env_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,14 +323,16 @@ def test_postgres_database_missing_docker_and_invalid_url(
         with postgres_database("postgres:19-alpine", echo=lambda _: None):
             pass
     monkeypatch.setenv("TEST_DB_URL", "mysql://u@h/db")
-    with pytest.raises(ValueError, match="not a PostgreSQL URL"):
+    with pytest.raises(ValueError, match="must be a PostgreSQL URL") as exc:
         with postgres_database(IMAGE, env_var="TEST_DB_URL", echo=lambda _: None):
             pass
+    assert "supersecret" not in str(exc.value)
 
 
 def _fake_docker(
     calls: list[list[str]],
     *,
+    envs: list[Any] | None = None,
     run_code: int = 0,
     run_stderr: str = "",
     port_output: str = "127.0.0.1:49153\n",
@@ -306,6 +340,8 @@ def _fake_docker(
 ) -> Any:
     def fake_run(argv: list[str], **kwargs: Any) -> Any:
         calls.append(list(argv))
+        if envs is not None:
+            envs.append(kwargs.get("env"))
         if argv[1] == "info":
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if argv[1] == "run":
@@ -396,3 +432,30 @@ def test_postgres_database_uses_environment_without_docker(monkeypatch: pytest.M
     monkeypatch.setattr(verify, "docker_command", lambda: None)
     with postgres_database(IMAGE, env_var="TEST_DB_URL", echo=lambda _: None) as db:
         assert db.port == 5432
+
+
+def test_postgres_database_padded_image_and_password_via_env() -> None:
+    calls: list[list[str]] = []
+    envs: list[Any] = []
+    echoes: list[str] = []
+    with postgres_database(
+        f"  {IMAGE}  ",
+        user="app",
+        database="app_test",
+        docker="docker",
+        runner=_fake_docker(calls, envs=envs),
+        sleep=lambda _: None,
+        clock=lambda: 0.0,
+        echo=echoes.append,
+    ) as database:
+        password = database.password
+        assert password
+        assert database.url.endswith(f":{database.port}/app_test")
+    run_call = calls[1]
+    assert run_call[-1] == IMAGE
+    assert f"POSTGRES_PASSWORD={password}" not in run_call
+    assert "POSTGRES_PASSWORD" in run_call
+    run_env = envs[1]
+    assert isinstance(run_env, dict)
+    assert run_env["POSTGRES_PASSWORD"] == password
+    assert all(IMAGE in line for line in echoes if "starting a throwaway" in line)

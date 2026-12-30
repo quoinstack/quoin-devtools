@@ -75,6 +75,18 @@ def test_normalize_postgres_url_errors() -> None:
             continue
         with pytest.raises(ValueError, match="must be a PostgreSQL URL"):
             normalize_postgres_url(bad, label="APP_URL")
+    for scheme in ("postgresfoo", "postgresql+", "postgresql+bad/scheme"):
+        with pytest.raises(ValueError, match="must be a PostgreSQL URL"):
+            normalize_postgres_url(f"{scheme}://user:supersecret@host/db")
+        with pytest.raises(ValueError, match="must be a PostgreSQL URL") as exc:
+            normalize_postgres_url(f"{scheme}://user:supersecret@host/db")
+        assert "supersecret" not in str(exc.value)
+    with pytest.raises(ValueError, match="must be a PostgreSQL URL") as exc:
+        normalize_postgres_url("user:supersecret@postgresql://host/db")
+    assert "supersecret" not in str(exc.value)
+    with pytest.raises(ValueError, match="is not a PostgreSQL URL") as exc:
+        normalize_postgres_url("supersecret-without-scheme")
+    assert "supersecret" not in str(exc.value)
     with pytest.raises(ValueError, match="driver must not be empty"):
         normalize_postgres_url("postgresql://u@h/db", driver="  ")
     with pytest.raises(ValueError, match="is not a PostgreSQL URL"):
@@ -222,3 +234,29 @@ def test_pytest_helpers() -> None:
     with pytest.raises(pytest.UsageError, match="not a PostgreSQL URL"):
         destructive_database_guard("not-a-url", override_env="ALLOW", environ={})
     assert database_name("postgresql://u@h/app") == "app"
+
+
+def test_url_errors_omit_credentials_and_reject_postgres_prefix_schemes() -> None:
+    for bad_url in (
+        "mysql://user:supersecret@host/db",
+        "postgresfoo://user:supersecret@host/db",
+        "supersecret-no-scheme",
+    ):
+        with pytest.raises(ValueError) as exc:
+            ensure_destructive_database_url(bad_url, override_env="ALLOW", environ={})
+        text = str(exc.value)
+        assert "supersecret" not in text
+        assert "user@" not in text
+
+    with pytest.raises(pytest.UsageError) as exc:
+        require_test_database_url("APP_DB", environ={"APP_DB": "postgresfoo://u:supersecret@h/db"})
+    assert "supersecret" not in str(exc.value)
+    with pytest.raises(pytest.UsageError) as exc:
+        destructive_database_guard(
+            "postgresfoo://u:supersecret@h/db", override_env="ALLOW", environ={}
+        )
+    assert "supersecret" not in str(exc.value)
+    assert (
+        require_test_database_url("APP_DB", environ={"APP_DB": "postgresql+psycopg://u:p@h/db"})
+        == "postgresql+psycopg://u:p@h/db"
+    )

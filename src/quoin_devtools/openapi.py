@@ -236,9 +236,10 @@ def validate_security(
             problems.append(
                 f"components.securitySchemes is missing required scheme {scheme_name!r}"
             )
+    global_security = schema.get("security")
     for path, method, operation in iter_operations(schema):
         route = f"{method.upper()} {path}"
-        security = operation.get("security")
+        security = operation.get("security", global_security)
         if security is None:
             if require_operation_security:
                 problems.append(f"{route}: missing operation security")

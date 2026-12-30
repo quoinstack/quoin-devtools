@@ -54,7 +54,8 @@ host application.
   digest-pinned; no silent skip when Docker and an env URL are both absent.
 - Destructive test helpers refuse non-disposable databases (default name marker
   `_test`, explicit override env) and never print credentials. Passwords and
-  configured database URLs stay out of reprs and logs.
+  configured database URLs stay out of reprs, argv, errors and logs; command
+  echoes redact leading env-prefix values.
 - OpenAPI helpers shape/render/validate; app-specific import/bootstrap callbacks
   and path allowlists remain repo-owned. Versioning helpers take repo-owned
   target maps. Client tooling keeps operation registries and contracts local.

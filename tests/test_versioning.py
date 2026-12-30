@@ -595,3 +595,117 @@ def test_main_covers_missing_config_and_bad_changes_and_check_failures(
     assert main(["--config", str(config), "rollback", "--changes", str(bad_changes)]) == 2
     # Missing changes file.
     assert main(["--config", str(config), "rollback", "--changes", str(tmp_path / "none")]) == 2
+
+
+def test_package_json_target_matches_only_root_version(tmp_path: Path) -> None:
+    (tmp_path / "web").mkdir()
+    path = tmp_path / "web" / "package.json"
+    path.write_text(
+        "{\n"
+        '  "name": "app",\n'
+        '  "version": "0.1.0",\n'
+        '  "dependencies": {\n'
+        '    "nested": {"version": "9.9.9"}\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    target = package_json_target()
+    assert read_version(tmp_path, target) == "0.1.0"
+    changes = bump_version(tmp_path, [target], "0.2.0-beta.1")
+    assert changes[0].old == "0.1.0"
+    assert changes[0].new == "0.2.0-beta.1"
+    text = path.read_text(encoding="utf-8")
+    assert '"version": "0.2.0-beta.1"' in text
+    assert '"nested": {"version": "9.9.9"}' in text
+    assert read_version(tmp_path, target) == "0.2.0-beta.1"
+
+    # Root-only version is required even when nested dependency versions exist.
+    path.write_text(
+        '{"name": "app", "dependencies": {"x": {"version": "1.0.0"}}}', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="no root JSON property 'version'"):
+        read_version(tmp_path, target)
+    path.write_text('{"version": "0.1.0", "version": "0.2.0"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="matched 2 times"):
+        read_version(tmp_path, target)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[]", "root of package.json is not a JSON object"),
+        ("{}", "no root JSON property 'version'"),
+        ('{"version": 1}', "is not a string"),
+        ('{"version" "0.1.0"}', "expected ':'"),
+        ('{"version": }', "invalid JSON value"),
+        ('{"version": "0.1.0" "name": "x"}', "malformed JSON object"),
+        ('{"name": "x",}', "malformed JSON object"),
+        ('{"version": "0.1.0"} trailing', "malformed JSON document"),
+        ('{"name": }', "invalid JSON value"),
+        ("{", "invalid JSON"),
+    ],
+)
+def test_package_json_target_reports_malformed_documents(
+    tmp_path: Path, text: str, message: str
+) -> None:
+    (tmp_path / "package.json").write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        read_version(tmp_path, package_json_target("package.json"))
+
+
+def test_pin_target_requires_package_token_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "deps.txt"
+    path.write_text(
+        "quoin-foo==1.2.3\nmyfoo==1.2.3\nfoo-bar==1.2.3\nfoo==0.1.0)\n",
+        encoding="utf-8",
+    )
+    target = pin_target("deps.txt", "foo")
+    assert read_version(tmp_path, target) == "0.1.0"
+    bump_version(tmp_path, [target], "0.2.0")
+    updated = path.read_text(encoding="utf-8")
+    assert "foo==0.2.0)" in updated
+    assert "quoin-foo==1.2.3" in updated
+    assert "myfoo==1.2.3" in updated
+    assert "foo-bar==1.2.3" in updated
+
+    path.write_text("quoin-foo==1.2.3\nmyfoo==1.2.3\nfoo-bar==1.2.3\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no version match"):
+        read_version(tmp_path, target)
+
+    path.write_text('"FOO==1.0.0"\n"quoin-foo==1.0.0"\n', encoding="utf-8")
+    assert read_version(tmp_path, target) == "1.0.0"
+
+
+def test_dry_run_does_not_write_changes_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tree = _tree(tmp_path)
+    (tree / "deps.txt").write_text("pkg==0.1.0\n", encoding="utf-8")
+    (tree / "custom.txt").write_text("[meta]\nv=0.1.0\n", encoding="utf-8")
+    config = _write_config(tmp_path)
+    dry_changes = tmp_path / "dry-changes.json"
+    assert (
+        main(
+            [
+                "--config",
+                str(config),
+                "bump",
+                "0.2.0",
+                "--dry-run",
+                "--changes",
+                str(dry_changes),
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "(dry run: nothing written)" in captured.out
+    assert not dry_changes.exists()
+    assert main(["--config", str(config), "check"]) == 0
+    capsys.readouterr()
+
+    changes_path = tmp_path / "changes.json"
+    assert main(["--config", str(config), "bump", "0.2.0", "--changes", str(changes_path)]) == 0
+    assert changes_path.is_file()
+    assert json.loads(changes_path.read_text(encoding="utf-8"))[0]["new"] == "0.2.0"

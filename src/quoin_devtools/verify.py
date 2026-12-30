@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
+from quoin_devtools.testing import normalize_postgres_url
+
 Runner = Callable[..., subprocess.CompletedProcess[Any]]
 Echo = Callable[[str], None]
 
@@ -87,12 +89,13 @@ def parse_env_prefix(segment: str) -> tuple[dict[str, str], list[str]]:
 
     Returns ``(env, argv)`` where ``env`` holds the leading assignments and
     ``argv`` is the remaining executable and arguments. Raises ``ValueError``
-    when there is no executable left or quoting is malformed.
+    when there is no executable left or quoting is malformed; error messages
+    never interpolate the raw segment so env values stay out of logs.
     """
     try:
         tokens = shlex.split(segment)
     except ValueError as error:
-        raise ValueError(f"could not parse command {segment!r}: {error}") from error
+        raise ValueError(f"could not parse command segment: {error}") from error
     env: dict[str, str] = {}
     index = 0
     while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
@@ -100,8 +103,26 @@ def parse_env_prefix(segment: str) -> tuple[dict[str, str], list[str]]:
         env[key] = value
         index += 1
     if index >= len(tokens):
-        raise ValueError(f"command has no executable: {segment!r}")
+        raise ValueError("command has no executable")
     return env, tokens[index:]
+
+
+def redact_command(segment: str) -> str:
+    """Render a command for logs, redacting leading env-prefix values."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return "<unparseable command>"
+    redacted: list[str] = []
+    index = 0
+    while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
+        key = tokens[index].split("=", 1)[0]
+        redacted.append(f"{key}=***")
+        index += 1
+    if not redacted:
+        return segment
+    redacted.extend(shlex.quote(token) for token in tokens[index:])
+    return " ".join(redacted)
 
 
 def resolve_executable(argv: Sequence[str]) -> list[str]:
@@ -133,7 +154,7 @@ def run_step(
         prefix_env, argv = parse_env_prefix(segment)
         resolved = resolve_executable(argv)
         merged_env = {**base_env, **prefix_env}
-        echo(f"$ {segment}  (cwd={cwd})")
+        echo(f"$ {redact_command(segment)}  (cwd={cwd})")
         result = run(resolved, cwd=cwd, env=merged_env)
         if result.returncode != 0:
             print(
@@ -280,13 +301,16 @@ class PostgresDatabase:
 
     @classmethod
     def from_url(cls, url: str) -> PostgresDatabase:
-        parsed = urlparse(url.strip())
-        if not parsed.scheme.startswith("postgres"):
-            raise ValueError(f"not a PostgreSQL URL: {url!r}")
+        raw = url.strip()
+        try:
+            normalized = normalize_postgres_url(raw, label="database URL")
+        except ValueError as error:
+            raise ValueError(str(error)) from None
+        parsed = urlparse(normalized)
         try:
             port = parsed.port or 5432
-        except ValueError as error:
-            raise ValueError(f"invalid PostgreSQL URL port: {error}") from error
+        except ValueError:
+            raise ValueError("invalid PostgreSQL URL port") from None
         return cls(
             host=parsed.hostname or "127.0.0.1",
             port=port,
@@ -295,7 +319,7 @@ class PostgresDatabase:
             database=unquote((parsed.path or "").lstrip("/")),
             scheme=parsed.scheme,
             query=parsed.query,
-            configured_url=url.strip(),
+            configured_url=raw,
         )
 
     @property
@@ -369,7 +393,7 @@ def postgres_database(
             yield PostgresDatabase.from_url(configured)
             return
 
-    validate_digest_pinned_image(image)
+    image = validate_digest_pinned_image(image)
     run = runner or subprocess.run
     docker_executable = docker if docker is not None else docker_command()
     if docker_executable is None or not docker_available(docker_executable, runner=runner):
@@ -400,7 +424,7 @@ def postgres_database(
             "--env",
             f"POSTGRES_USER={user}",
             "--env",
-            f"POSTGRES_PASSWORD={password}",
+            "POSTGRES_PASSWORD",
             "--env",
             f"POSTGRES_DB={database}",
             "--publish",
@@ -409,6 +433,7 @@ def postgres_database(
         ],
         capture_output=True,
         text=True,
+        env={**os.environ, "POSTGRES_PASSWORD": password},
     )
     if started.returncode != 0:
         raise RuntimeError(

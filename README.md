@@ -45,7 +45,8 @@ uv add --dev "quoin-devtools[pytest]"
 revisions (`MIG001`-`MIG009`), preserving AST alias tracking, batch operations,
 inspector existence-guard exemptions, line-scoped waiver pragmas and the
 `migration_lint_exemptions.toml` registry. Repo paths and waiver locations are
-configuration:
+configuration; relative `versions_dir` and exemptions paths resolve against
+`repo_root` (explicit absolute overrides are kept):
 
 ```sh
 quoin-migration-lint --repo-root .                  # default alembic/versions
@@ -64,7 +65,9 @@ issues = lint_revision_source(source_text, "0001_init.py")
 ### CI parity
 
 `quoin_devtools.ci_parity` parses workflow `run:` values (inline and block
-scalars), working directories and jobs, extracts the `COMMANDS` table from a
+scalars with indicators/comments, quoted inline commands), any step mapping key
+order (first key may be `id`, `if`, `env`, `shell`, `timeout-minutes` or a
+bare `-`), working directories and jobs, extracts the `COMMANDS` table from a
 verify script with `ast` without importing it, and compares normalized sets:
 
 ```python
@@ -81,14 +84,17 @@ assert_ci_parity([Path(".github/workflows/ci.yml")], Path("tools/verify.py"))
 ```
 
 The CLI is `quoin-ci-parity --verify tools/verify.py .github/workflows/ci.yml`.
-Multiple workflow files and a custom table variable are supported.
+Multiple workflow files, a custom table variable, `--ignore-cwd` and
+`--exclude-name` (for documented CI-only steps) are supported.
 
 ### Verify runner and PostgreSQL context
 
 `quoin_devtools.verify` supplies `Step`/`StepResult`, cross-platform argv
 execution (one logical line at a time, no shell), leading `KEY=value`
-env-prefix parsing, and a digest-pinned throwaway PostgreSQL context manager.
-Repositories keep their own `COMMANDS` tables local:
+env-prefix parsing (values redacted in logs/errors), and a digest-pinned
+throwaway PostgreSQL context manager (password passed to Docker via its
+environment, never argv; image input is stripped/validated). Repositories keep
+their own `COMMANDS` tables local:
 
 ```python
 from pathlib import Path
@@ -118,8 +124,9 @@ with postgres_database(
 ### OpenAPI, versioning and client tooling
 
 `quoin_devtools.openapi` renders deterministic JSON, checks freshness, selects
-paths, prunes unreferenced schemas, validates operation IDs and security, and
-runs repo-owned import/bootstrap callbacks:
+paths, prunes unreferenced schemas, validates operation IDs and security (inheriting
+top-level `security` when an operation omits it), and runs repo-owned
+import/bootstrap callbacks:
 
 ```python
 from pathlib import Path
@@ -137,8 +144,12 @@ status = export_openapi(
 `quoin_devtools.versioning` checks, bumps and rolls back versions from a
 repo-owned target map (pyproject, `__version__`, `package.json`, `uv.lock`
 root entry, exact pins or named-group regexes) with PEP 440/SemVer conversion
-and atomic, all-or-nothing writes. Its `quoin-versioning` CLI reads a small
-TOML/JSON target config (or pass `VersionTarget` values from Python):
+and atomic, all-or-nothing writes. `package.json` matching reads/writes only the
+root `version` property structurally (nested dependency versions never match),
+and pin targets enforce package token boundaries (`foo` never matches
+`quoin-foo`). Its `quoin-versioning` CLI reads a small TOML/JSON target config
+(or pass `VersionTarget` values from Python); `bump --dry-run --changes PATH`
+leaves `PATH` unwritten:
 
 ```toml
 canonical = "pyproject.toml"
@@ -162,16 +173,20 @@ package = "app"
 ```
 
 `quoin_devtools.client` provides generic `datamodel-code-generator` invocation
-and deterministic ruff formatting, generated-file freshness checks,
-`ContractReport`/schema/ref/model-check building blocks, and wheel/sdist
-inspection (`quoin-check-wheel` reads `pyproject.toml` defaults). Client
-operation registries and contracts stay repo-local.
+and deterministic ruff formatting, generated-file freshness checks (relative
+output paths resolve against `CodegenConfig.root`, regardless of process cwd),
+`ContractReport`/schema/ref/model-check building blocks (list models unwrap
+array item schemas and resolve item refs), and wheel/sdist inspection
+(`quoin-check-wheel` reads `pyproject.toml` defaults). Client operation
+registries and contracts stay repo-local.
 
 ### Testing helpers
 
 `quoin_devtools.testing` has no pytest dependency: destructive-database URL
-guards, PostgreSQL URL normalization, database-name parsing and quoted
-`TRUNCATE` SQL construction. `quoin_devtools.pytest_helpers` is the optional
+guards, PostgreSQL URL normalization (allowlisting `postgres`/`postgresql` and
+explicit `postgresql+<driver>` schemes; errors omit URL credentials),
+database-name parsing and quoted `TRUNCATE` SQL construction.
+`quoin_devtools.pytest_helpers` is the optional
 pytest-facing wrapper (convert errors to `pytest.UsageError`) and imports
 pytest only when imported explicitly:
 

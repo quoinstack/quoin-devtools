@@ -23,19 +23,20 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-_STEP_ITEM = re.compile(r"^(?P<indent>[ ]*)-[ ]+(?P<rest>\S.*)$")
-_STEP_KEY = re.compile(r"^(?:name|uses|run):")
-_RUN_LINE = re.compile(r"^(?P<indent>[ ]*)run:(?:[ ]+(?P<value>.*?))?[ ]*$")
+_DASH_LINE = re.compile(r"^(?P<indent>[ ]*)-(?:(?P<space>[ ]+)(?P<rest>\S.*))?[ ]*$")
+_KEY_LINE = re.compile(r"^(?P<key>[A-Za-z0-9_-]+):(?:[ ]+(?P<value>.*))?$")
 _WORKDIR_LINE = re.compile(r"^[ ]*working-directory:[ ]*(?P<value>.*?)[ ]*$")
-_NAME_LINE = re.compile(r"^[ ]*name:[ ]*(?P<value>.*?)[ ]*$")
 _JOB_LINE = re.compile(r"^  (?P<name>[A-Za-z0-9_-]+):[ ]*$")
-_BLOCK_MARKERS = {"|", "|-", "|+", ">", ">-", ">+"}
+_STEPS_LINE = re.compile(r"^steps:[ \t]*(?:#.*)?$")
+_BLOCK_HEADER = re.compile(r"^(?P<style>[|>])(?P<mods>[0-9+-]*)(?:[ \t]+#.*)?$")
+_SINGLE_QUOTED = re.compile(r"^'(?P<value>(?:[^']|'')*)'(?:[ \t]+#.*)?$")
 
 
 @dataclass(frozen=True)
@@ -105,12 +106,51 @@ def normalize_cwd(text: str) -> str:
     cwd = text.strip().strip("'\"").replace("\\", "/")
     while cwd.startswith("./"):
         cwd = cwd[2:]
-    return cwd.rstrip("/")
+    cwd = cwd.rstrip("/")
+    return "" if cwd == "." else cwd
 
 
-def _block_scalar(lines: list[str], start: int, parent_indent: int) -> tuple[str, int]:
+def _parse_inline_scalar(raw: str) -> str:
+    """Parse a YAML inline scalar, stripping matching quotes and comments."""
+    value = raw.strip()
+    if not value:
+        return ""
+    if value.startswith("'"):
+        match = _SINGLE_QUOTED.match(value)
+        if match is not None:
+            return match.group("value").replace("''", "'")
+    if value.startswith('"'):
+        escaped = False
+        for index in range(1, len(value)):
+            character = value[index]
+            if escaped:
+                escaped = False
+                continue
+            if character == "\\":
+                escaped = True
+                continue
+            if character == '"':
+                remainder = value[index + 1 :].strip()
+                if remainder and not remainder.startswith("#"):
+                    break
+                literal = value[: index + 1]
+                try:
+                    decoded = json.loads(literal)
+                except json.JSONDecodeError:
+                    decoded = literal[1:-1]
+                return decoded if isinstance(decoded, str) else literal[1:-1]
+        return value
+    return re.sub(r"[ \t]+#.*$", "", value).rstrip()
+
+
+def _block_scalar(
+    lines: list[str],
+    start: int,
+    parent_indent: int,
+    indicator: str | None = None,
+) -> tuple[str, int]:
     collected: list[str] = []
-    block_indent: int | None = None
+    block_indent = parent_indent + int(indicator) if indicator is not None else None
     index = start
     while index < len(lines):
         raw = lines[index]
@@ -134,43 +174,72 @@ def _block_scalar(lines: list[str], start: int, parent_indent: int) -> tuple[str
 
 
 def _parse_step_block(block: list[str]) -> WorkflowStep | None:
-    """Extract (cwd, command, name) from one YAML step block."""
-    item = _STEP_ITEM.match(block[0])
+    """Extract (cwd, command, name) from any YAML step mapping block."""
+    item = _DASH_LINE.match(block[0])
     if item is None:
         return None
-    key_column = item.start("rest")
-    normalized = [" " * key_column + item.group("rest"), *block[1:]]
+    dash_indent = len(item.group("indent"))
+    rest = item.group("rest")
+    if rest is not None:
+        space = item.group("space") or " "
+        key_column = dash_indent + 1 + len(space)
+        normalized = [" " * key_column + rest, *block[1:]]
+    else:
+        normalized = block[1:]
+        key_column = None
+        for candidate in normalized:
+            if not candidate.strip():
+                continue
+            indent = len(candidate) - len(candidate.lstrip(" "))
+            if indent <= dash_indent:
+                return None
+            key_column = indent
+            break
+        if key_column is None:
+            return None
     cwd = ""
     command: str | None = None
     name: str | None = None
     index = 0
     while index < len(normalized):
         line = normalized[index]
-        column = len(line) - len(line.lstrip(" ")) if line.strip() else 0
+        if not line.strip():
+            index += 1
+            continue
+        column = len(line) - len(line.lstrip(" "))
         if column != key_column:
             index += 1
             continue
-        workdir = _WORKDIR_LINE.match(line)
-        if workdir is not None:
-            cwd = normalize_cwd(workdir.group("value"))
+        match = _KEY_LINE.match(line[key_column:].rstrip())
+        if match is None:
             index += 1
             continue
-        name_match = _NAME_LINE.match(line)
-        if name_match is not None and "run:" not in line:
-            value = name_match.group("value").strip().strip("'\"")
-            if value:
-                name = value
+        key = match.group("key")
+        raw_value = match.group("value")
+        if key == "run":
+            if raw_value is None:
+                command, index = _block_scalar(normalized, index + 1, key_column)
+            else:
+                value = raw_value.strip()
+                header = _BLOCK_HEADER.match(value)
+                if header is not None:
+                    mods = header.group("mods") or ""
+                    indicator = next((character for character in mods if character.isdigit()), None)
+                    command, index = _block_scalar(normalized, index + 1, key_column, indicator)
+                else:
+                    command = _parse_inline_scalar(raw_value)
+                    index += 1
+        elif key == "working-directory":
+            if raw_value is not None:
+                cwd = normalize_cwd(_parse_inline_scalar(raw_value))
             index += 1
-            continue
-        run = _RUN_LINE.match(line)
-        if run is None:
+        elif key == "name":
+            if raw_value is not None:
+                parsed_name = _parse_inline_scalar(raw_value)
+                if parsed_name:
+                    name = parsed_name
             index += 1
-            continue
-        value = run.group("value")
-        if value is None or value in _BLOCK_MARKERS:
-            command, index = _block_scalar(normalized, index + 1, column)
         else:
-            command = value
             index += 1
     if command is None or not command.strip():
         return None
@@ -219,7 +288,7 @@ def _default_workdirs(lines: list[str]) -> tuple[str, dict[str, str]]:
             elif run_indent is not None and indent > run_indent:
                 match = _WORKDIR_LINE.match(line)
                 if match is not None:
-                    value = normalize_cwd(match.group("value"))
+                    value = normalize_cwd(_parse_inline_scalar(match.group("value")))
                     if in_jobs and job is not None:
                         job_defaults[job] = value
                     else:
@@ -232,8 +301,10 @@ def _default_workdirs(lines: list[str]) -> tuple[str, dict[str, str]]:
 def parse_workflow_steps(text: str) -> list[WorkflowStep]:
     """Parse every run step in a workflow file, in file order.
 
-    Handles inline ``run:`` values, ``|``/``>`` block scalars (with chomping
-    indicators), per-step ``working-directory:`` and job/workflow-level
+    Handles any step mapping key order (including ``id``, ``if``, ``env``,
+    ``shell``, ``timeout-minutes`` first or a bare ``-``), inline and block
+    scalar ``run:`` values with scalar indicators/comments, quoted inline
+    scalars, per-step ``working-directory:`` and workflow/job-level
     ``defaults.run.working-directory``. A step's explicit working-directory
     overrides its job default.
     """
@@ -242,27 +313,42 @@ def parse_workflow_steps(text: str) -> list[WorkflowStep]:
     steps: list[WorkflowStep] = []
     in_jobs = False
     job: str | None = None
+    steps_indent: int | None = None
     index = 0
     while index < len(lines):
         line = lines[index]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" ")) if stripped else 0
         if line.rstrip() == "jobs:":
             in_jobs = True
             job = None
+            steps_indent = None
             index += 1
             continue
         if in_jobs and line and not line.startswith(" "):
             in_jobs = False
+            steps_indent = None
         if in_jobs:
             job_match = _JOB_LINE.match(line)
             if job_match is not None:
                 job = job_match.group("name")
+                steps_indent = None
                 index += 1
                 continue
-        item = _STEP_ITEM.match(line)
-        if item is None or not _STEP_KEY.match(item.group("rest")):
+            if _STEPS_LINE.match(stripped):
+                steps_indent = indent
+                index += 1
+                continue
+            if steps_indent is not None and stripped and indent <= steps_indent:
+                steps_indent = None
+        item = _DASH_LINE.match(line)
+        if item is None or steps_indent is None:
             index += 1
             continue
-        indent = len(item.group("indent"))
+        dash_indent = len(item.group("indent"))
+        if dash_indent <= steps_indent:
+            index += 1
+            continue
         block = [line]
         cursor = index + 1
         while cursor < len(lines):
@@ -272,7 +358,7 @@ def parse_workflow_steps(text: str) -> list[WorkflowStep]:
                 cursor += 1
                 continue
             current_indent = len(raw) - len(raw.lstrip(" "))
-            if current_indent <= indent:
+            if current_indent <= dash_indent:
                 break
             block.append(raw)
             cursor += 1
